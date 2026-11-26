@@ -35,7 +35,8 @@ You can also run it on other standalone devices like raspberry pi, mac mini, etc
 - **On-device turn-taking** — Silero VAD + Smart Turn v3 run locally to decide
   when you've started and stopped talking.
 - **Tools** — web search, real browser automation, and email, each opt-in. You can write custom tools easily.
-- **Android app** — use your phone as the mic/speaker for your openlily server.
+- **Android app + cloud server** — use your phone as the mic/speaker, talking to
+  openlily on your computer or deployed to Render (`server/Dockerfile`).
   See [android/README.md](android/README.md).
 - **Usable as a library** — the same brains, tools, and audio cues ship as an
   installable `openlily` package you can drop into your own Pipecat agent and deploy

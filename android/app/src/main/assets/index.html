@@ -60,10 +60,13 @@
   <section id="settings">
     <label for="url">openlily server URL</label>
     <input id="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
-           placeholder="http://192.168.1.20:7860">
-    <p class="hint">On your computer run
-      <code>uv run bot.py --mode webrtc --host 0.0.0.0</code>
-      in <code>server/</code>, then enter its LAN address here.</p>
+           placeholder="https://your-app.onrender.com">
+    <label for="key">Access key (if the server has one)</label>
+    <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+           placeholder="OPENLILY_ACCESS_KEY">
+    <p class="hint">Cloud server (Render): enter its <code>https://</code> URL.
+      Home computer: run <code>uv run bot.py --mode webrtc --host 0.0.0.0</code>
+      in <code>server/</code> and enter <code>http://&lt;its-LAN-IP&gt;:7860</code>.</p>
     <button class="save" id="save">Save</button>
   </section>
 
@@ -83,18 +86,29 @@
   // ---- settings -------------------------------------------------------------
   const getUrl = () => (native ? native.getServerUrl() : localStorage.getItem("server_url")) || "";
   const setUrl = (u) => native ? native.setServerUrl(u) : localStorage.setItem("server_url", u);
+  const store = {
+    get(k) { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+  };
+  const getKey = () => store.get("access_key");
   const normalize = (u) => {
     u = u.trim().replace(/\/+$/, "");
-    if (u && !/^https?:\/\//i.test(u)) u = "http://" + u;
-    if (u && !/:\d+$/.test(u.replace(/^https?:\/\//i, "").split("/")[0])) u += ":7860";
+    if (!u) return u;
+    if (!/^(https?|wss?):\/\//i.test(u)) u = (/\.onrender\.com/i.test(u) ? "https://" : "http://") + u;
+    // A bare LAN host gets the dev runner's default port; https hosts keep 443.
+    if (/^(http|ws):/i.test(u) && !/:\d+$/.test(u.replace(/^\w+:\/\//i, "").split("/")[0])) u += ":7860";
     return u;
   };
+  // https:// (cloud, e.g. Render) or ws(s):// -> WebSocket transport; http:// (LAN) -> WebRTC.
+  const useWebSocket = (u) => /^(https|wss?):/i.test(u);
   $("url").value = getUrl();
+  $("key").value = getKey();
   if (!getUrl()) $("settings").classList.add("open");
   $("gear").onclick = () => $("settings").classList.toggle("open");
   $("save").onclick = () => {
     const u = normalize($("url").value);
     $("url").value = u; setUrl(u);
+    store.set("access_key", $("key").value.trim());
     $("settings").classList.remove("open");
     status(u ? "Saved. Tap Talk to connect." : "Enter your server URL.");
   };
@@ -220,6 +234,7 @@
   async function connect() {
     const base = normalize(getUrl());
     if (!base) { $("settings").classList.add("open"); status("Enter your server URL first."); return; }
+    if (useWebSocket(base)) return connectWs(base);
     setState("connecting"); status("Connecting…"); sawBotOutput = false; botBubble = null;
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
@@ -254,8 +269,15 @@
       await waitForIce(pc);
       const answer = await postJson(base + "/api/offer", {
         sdp: pc.localDescription.sdp, type: pc.localDescription.type,
+        request_data: { key: getKey() },
       });
       await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type });
+      const thisPc = pc;
+      setTimeout(() => {
+        if (pc === thisPc && state === "connecting") {
+          disconnect(); status("Couldn't connect (wrong access key, or the server isn't reachable).");
+        }
+      }, 15000);
       meter = startMeter(micStream, "mic");
     } catch (err) {
       disconnect();
@@ -264,7 +286,103 @@
     }
   }
 
+  // ---- WebSocket session (cloud hosts without WebRTC/UDP, e.g. Render) ------
+  // Wire format (server/src/openlily/ws_serializer.py): binary = PCM16 mono audio
+  // (we send 16 kHz, server sends 24 kHz); text = JSON (RTVI + interrupt).
+  const IN_RATE = 16000, OUT_RATE = 24000;
+  let ws = null, capCtx = null, capNode = null, capSrc = null, playCtx = null;
+  let playHead = 0, playing = new Set(), wsOpened = false;
+
+  const botAudible = () => playCtx && playHead > playCtx.currentTime - 0.35;
+
+  function stopPlayback() {
+    playing.forEach((s) => { try { s.stop(); } catch {} });
+    playing.clear();
+    if (playCtx) playHead = playCtx.currentTime;
+  }
+
+  function playPcm(buf) {
+    const pcm = new Int16Array(buf);
+    let loud = false;
+    const f = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) { f[i] = pcm[i] / 32768; if (!loud && Math.abs(pcm[i]) > 64) loud = true; }
+    if (!loud) return; // skip pure silence so "bot audible" tracks real speech
+    const ab = playCtx.createBuffer(1, f.length, OUT_RATE);
+    ab.copyToChannel(f, 0);
+    const src = playCtx.createBufferSource();
+    src.buffer = ab; src.connect(playCtx.destination);
+    const now = playCtx.currentTime;
+    if (playHead < now + 0.05) playHead = now + 0.05; // small jitter cushion
+    src.start(playHead); playHead += ab.duration;
+    playing.add(src); src.onended = () => playing.delete(src);
+    let sum = 0; for (let i = 0; i < f.length; i += 4) sum += f[i] * f[i];
+    $("talk").style.setProperty("--lvl", Math.min(1, Math.sqrt(sum / (f.length / 4)) * 4).toFixed(3));
+  }
+
+  async function connectWs(base) {
+    setState("connecting"); status("Connecting…"); sawBotOutput = false; botBubble = null; wsOpened = false;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      playCtx = new AudioContext({ sampleRate: OUT_RATE });
+      capCtx = new AudioContext({ sampleRate: IN_RATE });
+      playHead = playCtx.currentTime;
+
+      const url = base.replace(/^http/i, "ws") + "/ws-client" +
+                  (getKey() ? "?key=" + encodeURIComponent(getKey()) : "");
+      ws = new WebSocket(url);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        wsOpened = true;
+        ws.send(JSON.stringify({ label: "rtvi-ai", type: "client-ready",
+          id: Math.random().toString(36).slice(2),
+          data: { version: "1.0.0", about: { library: "openlily-android" } } }));
+        setState("live"); status("Listening… just talk.");
+        capSrc = capCtx.createMediaStreamSource(micStream);
+        capNode = capCtx.createScriptProcessor(1024, 1, 1);
+        capNode.onaudioprocess = (e) => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          const inp = e.inputBuffer.getChannelData(0);
+          const out = new Int16Array(inp.length);
+          // Half-duplex (like the local CLI): send silence while the bot is
+          // audible so it never hears itself through the phone speaker.
+          if (!muted && !botAudible()) {
+            let sum = 0;
+            for (let i = 0; i < inp.length; i++) {
+              const v = Math.max(-1, Math.min(1, inp[i])); out[i] = v * 32767; sum += v * v;
+            }
+            $("talk").style.setProperty("--lvl", Math.min(1, Math.sqrt(sum / inp.length) * 4).toFixed(3));
+          }
+          ws.send(out.buffer);
+        };
+        capSrc.connect(capNode); capNode.connect(capCtx.destination);
+      };
+      ws.onmessage = (e) => {
+        if (typeof e.data !== "string") { playPcm(e.data); return; }
+        let m; try { m = JSON.parse(e.data); } catch { return; }
+        if (m.type === "openlily-interrupt") { stopPlayback(); return; }
+        onServerMessage(e.data);
+      };
+      ws.onclose = (e) => {
+        if (state === "idle") return;
+        disconnect();
+        status(e.code === 4003 ? "Wrong or missing access key."
+               : wsOpened ? "Session ended." : "Can't reach server (it may be waking up — try again in a minute).");
+      };
+    } catch (err) {
+      disconnect();
+      status(err && err.name === "NotAllowedError" ? "Microphone permission denied."
+             : (err && err.message) || String(err));
+    }
+  }
+
   function disconnect() {
+    if (ws) { const w = ws; ws = null; try { w.close(); } catch {} }
+    try { capNode && capNode.disconnect(); capSrc && capSrc.disconnect(); } catch {}
+    stopPlayback();
+    capCtx?.close().catch(() => {}); playCtx?.close().catch(() => {});
+    capCtx = playCtx = capNode = capSrc = null;
     clearInterval(pingTimer); pingTimer = null;
     meter?.stop(); meter = null; botMeter?.stop(); botMeter = null;
     try { dc && dc.close(); } catch {}

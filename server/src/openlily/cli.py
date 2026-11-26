@@ -7,7 +7,8 @@ original bot:
 
     openlily                        # --mode local-with-wake-word (default)
     openlily --mode local           # talk via your mic/speakers
-    openlily --mode webrtc          # browser debug UI at localhost:7860
+    openlily --mode webrtc          # browser debug UI at localhost:7860, plus the
+                                    # WebSocket endpoint /ws-client (mobile app / cloud)
 
 (the same modes are available via ``uv run bot.py`` in this directory.)
 """
@@ -15,6 +16,7 @@ original bot:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import sys
 
@@ -97,12 +99,56 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
         await shutdown_tools()
 
 
+def _access_key_ok(runner_args: RunnerArguments) -> bool:
+    """Check the client's access key against ``$OPENLILY_ACCESS_KEY``, if set.
+
+    A publicly hosted server (e.g. on Render) spends *your* API credits for anyone
+    who can reach it, so when ``OPENLILY_ACCESS_KEY`` is set every session must
+    present it: as ``?key=`` on the ``/ws-client`` WebSocket URL, or as
+    ``{"key": ...}`` in the WebRTC offer's ``request_data``. Unset = open (fine on
+    a home LAN).
+    """
+    expected = os.getenv("OPENLILY_ACCESS_KEY", "")
+    if not expected:
+        return True
+    provided = ""
+    websocket = getattr(runner_args, "websocket", None)
+    if websocket is not None:
+        provided = websocket.query_params.get("key", "")
+    body = getattr(runner_args, "body", None)
+    if not provided and isinstance(body, dict):
+        provided = str(body.get("key", ""))
+    return hmac.compare_digest(provided.encode(), expected.encode())
+
+
 async def bot(runner_args: RunnerArguments):
-    """Dev-runner entry point (browser WebRTC UI)."""
+    """Dev-runner entry point: browser/Android WebRTC, or the plain WebSocket client."""
+    if not _access_key_ok(runner_args):
+        logger.warning("Rejecting session: missing or wrong access key")
+        websocket = getattr(runner_args, "websocket", None)
+        connection = getattr(runner_args, "webrtc_connection", None)
+        if websocket is not None:
+            await websocket.close(code=4003, reason="invalid access key")
+        elif connection is not None:
+            await connection.disconnect()
+        return
+
+    from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+    from openlily.ws_serializer import IN_SAMPLE_RATE, OUT_SAMPLE_RATE, PcmJsonSerializer
+
     transport_params = {
         "webrtc": lambda: TransportParams(
             audio_in_enabled=True,
             audio_out_enabled=True,
+        ),
+        # Plain WebSocket (/ws-client) for hosts without WebRTC/UDP, e.g. Render.
+        "websocket": lambda: FastAPIWebsocketParams(
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            audio_in_sample_rate=IN_SAMPLE_RATE,
+            audio_out_sample_rate=OUT_SAMPLE_RATE,
+            serializer=PcmJsonSerializer(),
         ),
     }
 
