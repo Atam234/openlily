@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The openlily server usually runs on your own LAN over plain HTTP
+     (webrtc mode with host 0.0.0.0), so cleartext must be allowed. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

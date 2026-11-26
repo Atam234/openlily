@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Simple lily: three petals over a mic-like stem -->
+    <path android:fillColor="#FFE58FB6"
+        android:pathData="M54,30 C60,38 62,46 54,58 C46,46 48,38 54,30 Z" />
+    <path android:fillColor="#FFF4C2DA"
+        android:pathData="M54,58 C44,56 36,50 34,40 C44,40 50,46 54,58 Z" />
+    <path android:fillColor="#FFF4C2DA"
+        android:pathData="M54,58 C64,56 72,50 74,40 C64,40 58,46 54,58 Z" />
+    <path android:fillColor="#FF7BD3A8"
+        android:pathData="M52.5,58 h3 v20 h-3 Z" />
+</vector>

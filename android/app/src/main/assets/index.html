@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>openlily</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #181b22; --line: #262a33; --text: #e9eaee;
+    --muted: #8b90a0; --accent: #e58fb6; --accent-2: #7bd3a8; --danger: #ef6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { display: flex; flex-direction: column; padding: 16px; gap: 14px; }
+  header { display: flex; align-items: center; justify-content: space-between; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: .2px; }
+  h1 span { color: var(--accent); }
+  .gear { background: none; border: 1px solid var(--line); color: var(--muted);
+    border-radius: 10px; padding: 6px 10px; font-size: 14px; }
+  #settings { background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px; display: none; flex-direction: column; gap: 8px; }
+  #settings.open { display: flex; }
+  label { font-size: 13px; color: var(--muted); }
+  input { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); font-size: 16px; }
+  .hint { font-size: 12px; color: var(--muted); margin: 0; }
+  .hint code { color: var(--text); }
+  .save { align-self: flex-end; background: var(--accent); color: #1a0f14; border: 0;
+    border-radius: 10px; padding: 8px 16px; font-weight: 600; }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+    padding: 4px 2px; }
+  .msg { max-width: 85%; padding: 9px 12px; border-radius: 14px; white-space: pre-wrap;
+    word-wrap: break-word; }
+  .user { align-self: flex-end; background: #2a2f3a; border-bottom-right-radius: 4px; }
+  .bot { align-self: flex-start; background: #2b1d25; border-bottom-left-radius: 4px; }
+  .sys { align-self: center; color: var(--muted); font-size: 13px; text-align: center; }
+  .empty { margin: auto; color: var(--muted); text-align: center; font-size: 14px; }
+  footer { display: flex; flex-direction: column; align-items: center; gap: 10px;
+    padding-bottom: env(safe-area-inset-bottom); }
+  #status { font-size: 14px; color: var(--muted); min-height: 20px; }
+  #talk { width: 112px; height: 112px; border-radius: 50%; border: 0; position: relative;
+    background: var(--accent); color: #1a0f14; font-size: 15px; font-weight: 700;
+    box-shadow: 0 0 0 calc(var(--lvl, 0) * 26px) rgba(229, 143, 182, .25);
+    transition: box-shadow 80ms linear, background 200ms; }
+  #talk.live { background: var(--danger); color: #fff; }
+  #talk.bot-speaking { box-shadow: 0 0 0 calc(var(--lvl, 0) * 26px) rgba(123, 211, 168, .3); }
+  #talk:disabled { opacity: .6; }
+  #mute { background: none; border: 1px solid var(--line); color: var(--muted);
+    border-radius: 999px; padding: 6px 14px; font-size: 13px; visibility: hidden; }
+  #mute.on { color: var(--danger); border-color: var(--danger); }
+</style>
+</head>
+<body>
+  <header>
+    <h1>open<span>lily</span></h1>
+    <button class="gear" id="gear">Server</button>
+  </header>
+
+  <section id="settings">
+    <label for="url">openlily server URL</label>
+    <input id="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+           placeholder="http://192.168.1.20:7860">
+    <p class="hint">On your computer run
+      <code>uv run bot.py --mode webrtc --host 0.0.0.0</code>
+      in <code>server/</code>, then enter its LAN address here.</p>
+    <button class="save" id="save">Save</button>
+  </section>
+
+  <main id="log"><div class="empty" id="empty">Tap the button and start talking.</div></main>
+
+  <footer>
+    <div id="status">Not connected</div>
+    <button id="talk">Talk</button>
+    <button id="mute">Mute mic</button>
+  </footer>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const native = window.OpenlilyNative || null;
+
+  // ---- settings -------------------------------------------------------------
+  const getUrl = () => (native ? native.getServerUrl() : localStorage.getItem("server_url")) || "";
+  const setUrl = (u) => native ? native.setServerUrl(u) : localStorage.setItem("server_url", u);
+  const normalize = (u) => {
+    u = u.trim().replace(/\/+$/, "");
+    if (u && !/^https?:\/\//i.test(u)) u = "http://" + u;
+    if (u && !/:\d+$/.test(u.replace(/^https?:\/\//i, "").split("/")[0])) u += ":7860";
+    return u;
+  };
+  $("url").value = getUrl();
+  if (!getUrl()) $("settings").classList.add("open");
+  $("gear").onclick = () => $("settings").classList.toggle("open");
+  $("save").onclick = () => {
+    const u = normalize($("url").value);
+    $("url").value = u; setUrl(u);
+    $("settings").classList.remove("open");
+    status(u ? "Saved. Tap Talk to connect." : "Enter your server URL.");
+  };
+
+  // ---- HTTP (via native bridge to dodge CORS / mixed content) ----------------
+  const pending = new Map();
+  let seq = 0;
+  window.__openlilyNativeResponse = (id, code, body) => {
+    const p = pending.get(id); if (!p) return;
+    pending.delete(id); p({ code, body });
+  };
+  async function postJson(url, payload) {
+    let res;
+    if (native) {
+      const id = String(++seq);
+      res = await new Promise((resolve) => {
+        pending.set(id, resolve);
+        native.request(id, "POST", url, JSON.stringify(payload));
+      });
+    } else {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+                                   body: JSON.stringify(payload) });
+      res = { code: r.status, body: await r.text() };
+    }
+    if (res.code === 0) throw new Error("Can't reach server (" + res.body + ")");
+    if (res.code < 200 || res.code > 299) throw new Error("Server error " + res.code);
+    return JSON.parse(res.body);
+  }
+
+  // ---- UI helpers ------------------------------------------------------------
+  const status = (t) => { $("status").textContent = t; };
+  let botBubble = null;
+  function addMsg(kind, text) {
+    $("empty")?.remove();
+    const el = document.createElement("div");
+    el.className = "msg " + kind; el.textContent = text;
+    $("log").appendChild(el);
+    $("log").scrollTop = $("log").scrollHeight;
+    return el;
+  }
+  function appendBot(text) {
+    if (!text) return;
+    if (!botBubble) botBubble = addMsg("bot", text.trim());
+    else { botBubble.textContent += (/^[\s.,!?;:]/.test(text) ? "" : " ") + text.trim();
+           $("log").scrollTop = $("log").scrollHeight; }
+  }
+
+  // ---- WebRTC session --------------------------------------------------------
+  let pc = null, dc = null, micStream = null, audioEl = null, pingTimer = null, meter = null;
+  let state = "idle"; // idle | connecting | live
+  let muted = false;
+
+  function setState(s) {
+    state = s;
+    const b = $("talk");
+    b.disabled = s === "connecting";
+    b.classList.toggle("live", s === "live");
+    b.textContent = s === "idle" ? "Talk" : s === "connecting" ? "…" : "End";
+    $("mute").style.visibility = s === "live" ? "visible" : "hidden";
+    if (native) native.setCallActive(s !== "idle");
+  }
+
+  function waitForIce(pc) {
+    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, 3000); // good enough on a LAN
+      pc.addEventListener("icegatheringstatechange", () => {
+        if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); }
+      });
+    });
+  }
+
+  function sendRtvi(type, data) {
+    if (dc && dc.readyState === "open") {
+      dc.send(JSON.stringify({ label: "rtvi-ai", type, id: Math.random().toString(36).slice(2),
+                               data }));
+    }
+  }
+
+  let sawBotOutput = false;
+  function onServerMessage(raw) {
+    let m; try { m = JSON.parse(raw); } catch { return; }
+    if (m.label !== "rtvi-ai") return;
+    const d = m.data || {};
+    switch (m.type) {
+      case "bot-ready": status("Listening…"); break;
+      case "user-started-speaking": status("Listening…"); break;
+      case "user-stopped-speaking": status("Thinking…"); break;
+      case "user-transcription":
+        if (d.final && d.text) { botBubble = null; addMsg("user", d.text); }
+        break;
+      case "bot-started-speaking": status("Speaking…"); $("talk").classList.add("bot-speaking"); break;
+      case "bot-stopped-speaking":
+        status("Listening…"); $("talk").classList.remove("bot-speaking"); botBubble = null; break;
+      case "bot-output":
+        if (d.aggregated_by === "word") break;
+        sawBotOutput = true; appendBot(d.text); break;
+      case "bot-transcription":
+        if (!sawBotOutput) appendBot(d.text); break;
+    }
+  }
+
+  function startMeter(stream, which) {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = ctx.createMediaStreamSource(stream);
+      const an = ctx.createAnalyser(); an.fftSize = 512; src.connect(an);
+      const buf = new Uint8Array(an.fftSize);
+      let raf;
+      const tick = () => {
+        an.getByteTimeDomainData(buf);
+        let sum = 0; for (const v of buf) { const x = (v - 128) / 128; sum += x * x; }
+        const lvl = Math.min(1, Math.sqrt(sum / buf.length) * 4);
+        if (which === "bot" ? lvl > 0.02 : !muted) $("talk").style.setProperty("--lvl", lvl.toFixed(3));
+        raf = requestAnimationFrame(tick);
+      };
+      tick();
+      return { stop: () => { cancelAnimationFrame(raf); ctx.close(); } };
+    } catch { return { stop() {} }; }
+  }
+  let botMeter = null;
+
+  async function connect() {
+    const base = normalize(getUrl());
+    if (!base) { $("settings").classList.add("open"); status("Enter your server URL first."); return; }
+    setState("connecting"); status("Connecting…"); sawBotOutput = false; botBubble = null;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+      micStream.getAudioTracks().forEach((t) => pc.addTrack(t, micStream));
+      dc = pc.createDataChannel("chat", { ordered: true });
+      dc.onopen = () => {
+        sendRtvi("client-ready", { version: "1.0.0", about: { library: "openlily-android" } });
+        pingTimer = setInterval(() => { if (dc.readyState === "open") dc.send("ping: " + Date.now()); }, 1000);
+      };
+      dc.onmessage = (e) => onServerMessage(e.data);
+
+      pc.ontrack = (e) => {
+        if (e.track.kind !== "audio") return;
+        if (!audioEl) { audioEl = new Audio(); audioEl.autoplay = true; }
+        audioEl.srcObject = e.streams[0] || new MediaStream([e.track]);
+        audioEl.play().catch(() => {});
+        botMeter?.stop(); botMeter = startMeter(audioEl.srcObject, "bot");
+      };
+      pc.onconnectionstatechange = () => {
+        const s = pc && pc.connectionState;
+        if (s === "connected") { setState("live"); status("Listening… just talk."); }
+        if (s === "failed" || s === "closed") {
+          if (state !== "idle") { disconnect(); status(s === "failed" ? "Connection failed." : "Disconnected."); }
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitForIce(pc);
+      const answer = await postJson(base + "/api/offer", {
+        sdp: pc.localDescription.sdp, type: pc.localDescription.type,
+      });
+      await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type });
+      meter = startMeter(micStream, "mic");
+    } catch (err) {
+      disconnect();
+      status(err && err.name === "NotAllowedError" ? "Microphone permission denied."
+             : (err && err.message) || String(err));
+    }
+  }
+
+  function disconnect() {
+    clearInterval(pingTimer); pingTimer = null;
+    meter?.stop(); meter = null; botMeter?.stop(); botMeter = null;
+    try { dc && dc.close(); } catch {}
+    try { pc && pc.close(); } catch {}
+    micStream?.getTracks().forEach((t) => t.stop());
+    if (audioEl) audioEl.srcObject = null;
+    pc = dc = micStream = null; muted = false;
+    $("mute").classList.remove("on"); $("mute").textContent = "Mute mic";
+    $("talk").classList.remove("bot-speaking"); $("talk").style.setProperty("--lvl", 0);
+    setState("idle");
+    status("Not connected");
+  }
+
+  $("talk").onclick = () => (state === "idle" ? connect() : disconnect());
+  $("mute").onclick = () => {
+    muted = !muted;
+    micStream?.getAudioTracks().forEach((t) => (t.enabled = !muted));
+    $("mute").classList.toggle("on", muted);
+    $("mute").textContent = muted ? "Unmute mic" : "Mute mic";
+  };
+  setState("idle");
+})();
+</script>
+</body>
+</html>
